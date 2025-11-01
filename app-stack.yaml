@@ -1,0 +1,153 @@
+Parameters:
+  VPCId:
+    Type: AWS::EC2::VPC::Id
+    Description: The ID of the existing VPC where resources will be launched
+    Default: "" 
+  SubnetId:
+    Type: AWS::EC2::Subnet::Id
+    Description: ID of an existing subnet
+  SubnetCidrBlock:
+    Type: String    
+  BucketId:
+    Type: String
+    Description: AId of the S3 bucket
+  RouteTableId:
+    Type: String
+    Description: ID of an existing Route Table
+    AllowedPattern: ^rtb-[a-f0-9]+$
+    ConstraintDescription: Must be a valid Route Table ID starting with 'rtb-'
+  Production:
+    Type: "String"
+    AllowedValues:
+      - "true"
+      - "false"
+    Default: "false"
+    Description: "A boolean parameter"
+  VpnUser:
+    Type: String
+    Description: openvpn user name
+  VpnPass:
+    Type: String
+    Description: openvpn password
+  LogGroup:
+    Type: String
+    Description: CloudWatch Log Group
+  Region:
+    Type: String
+    Description: Region
+  PrivateIpAddress:
+    Type: String
+    Description: "The private IP address to assign to the EC2 instance."
+  AMI:
+    Type: String
+    Description: The AMI to use for the docker host
+    
+Resources:
+
+  SecurityGroup:
+    Type: 'AWS::EC2::SecurityGroup'
+    Properties:
+      VpcId: !Ref VPCId
+      GroupDescription: 'Allow SSH access from EC2 Instance Connect only'
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: '22'
+          ToPort: '22'
+          CidrIp: 0.0.0.0/0 
+        - IpProtocol: tcp
+          FromPort: 1081
+          ToPort: 1180
+          CidrIp: !Ref SubnetCidrBlock
+
+  S3VPCEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      ServiceName: !Sub com.amazonaws.${AWS::Region}.s3
+      VpcId: !Ref VPCId
+      RouteTableIds:
+        - !Ref RouteTableId
+      VpcEndpointType: Gateway
+
+
+  AppInstanceRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ec2.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
+      Policies:
+        - PolicyName: AllowS3
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: s3:ListBucket
+                Resource: !Sub "arn:aws:s3:::${BucketId}"
+              - Effect: Allow
+                Action: s3:GetObject
+                Resource: !Sub "arn:aws:s3:::${BucketId}/*"
+        - PolicyName: AllowSpecificCloudWatchLogs
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogGroup
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                  - logs:GetLogEvents
+                  - logs:DescribeLogStreams
+                  - logs:DeleteLogStream
+                  - logs:FilterLogEvents
+                Resource: !Sub "arn:aws:logs:${Region}:${AWS::AccountId}:log-group:${LogGroup}:*"
+              - Effect: Allow
+                Action: logs:DescribeLogGroups
+                Resource: "*"
+  InstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles:
+        - !Ref AppInstanceRole
+
+  EC2Instance:
+    Type: AWS::EC2::Instance
+    Properties:
+      #VpcId: !Ref VPCId
+      PrivateIpAddress: !Ref PrivateIpAddress
+      InstanceType: t2.nano
+      ImageId: !Ref AMI
+      SubnetId: !Ref SubnetId
+      IamInstanceProfile: !Ref InstanceProfile
+      SecurityGroupIds: 
+        - !GetAtt SecurityGroup.GroupId
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash
+          yum install -y amazon-ssm-agent
+          systemctl enable amazon-ssm-agent
+          systemctl start amazon-ssm-agent          
+          exec > >(tee /var/log/user-data.log | logger -t user-data -s 2>/dev/console) 2>&1
+          set -x
+
+          echo "IS_PRODUCTION=${Production}" >> /etc/environment
+          echo "LOG_GROUP=${LogGroup}" >> /etc/environment
+          echo "AWS_REGION=${Region}" >> /etc/environment
+
+          source /etc/environment
+
+
+          mkdir /ec2-content
+          aws s3 cp s3://${BucketId}/ /ec2-content/ --recursive
+          cd /ec2-content
+          echo "${VpnUser}" > .secrets
+          echo "${VpnPass}" >> .secrets
+          echo "ip route add ${SubnetCidrBlock} via \$(ip route | awk '/default/ {print \$3}')" > up.sh
+          bash install.sh
+          docker compose up -d
+

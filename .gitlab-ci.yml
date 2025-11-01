@@ -1,0 +1,72 @@
+stages:
+  - validate  
+  - test-deploy
+  - promote
+  - prod-deploy
+
+variables:
+  AWS_ACCESS_KEY_ID: $AWS_ACCESS_KEY_ID
+  AWS_SECRET_ACCESS_KEY: $AWS_SECRET_ACCESS_KEY
+  AWS_DEFAULT_REGION: $AWS_DEFAULT_REGION
+  VPN_USER: $VPN_USER
+  VPN_PASS: $VPN_PASS
+  PROD_VPC_ID: $PROD_VPC_ID
+  PROD_SUBNET_ID: $PROD_SUBNET_ID
+  PROD_RT_ID: $PROD_RT_ID
+  PROD_IGW_ID: $PROD_IGW_ID
+  GIT_PUSH_TOKEN: $GIT_PUSH_TOKEN
+  BUCKET_NAME: $BUCKET_NAME
+  PROJECT_NAME: $PROJECT_NAME
+  AMI: $AMI
+  
+
+validate:
+  stage: validate
+  image:
+    name: amazon/aws-cli
+    entrypoint: ["/bin/sh", "-c"]
+  script:
+    - aws cloudformation validate-template --template-body file://app-stack.yaml
+    - echo "Validation passed."
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "dev"'
+
+test_deploy:
+  stage: test-deploy
+  image:
+    name: amazon/aws-cli
+    entrypoint: ["/bin/sh", "-c"]
+  script:
+    - echo $BUCKET_NAME
+    - bash push.sh false
+    - echo "Test Deploy completed."
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "dev"'
+
+promote_to_prod:
+  stage: promote
+  image: 
+    name: alpine/git:latest
+    entrypoint: ["/bin/sh", "-c"]
+  script:
+  - git remote set-url origin http://ci-bot:${GIT_PUSH_TOKEN}@127.0.0.1/${CI_PROJECT_PATH}.git
+  - git config --global user.email "ci@example.com"
+  - git config --global user.name "ci-bot"
+  - git fetch origin dev
+  - git checkout main
+  - git reset --hard origin/dev
+  - git push origin main --force
+
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "dev"'
+
+prod_deploy:
+  stage: prod-deploy
+  image:
+    name: amazon/aws-cli
+    entrypoint: ["/bin/sh", "-c"]
+  script:
+    - bash push.sh true
+    - echo "Prod Deploy completed."
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "main"'
